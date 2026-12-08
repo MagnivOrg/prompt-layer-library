@@ -17,6 +17,7 @@ from promptlayer.evaluations.scores import (
     extract_boolean_score_counts,
     extract_overall_score,
     llm_assertion_verdict,
+    unwrap_scorecard_measurement,
 )
 
 _FAILURE_EXAMPLE_LIMIT = 5
@@ -283,6 +284,7 @@ def format_pass_rate(passed: int, total: int) -> str:
 
 def format_scorer_value(value: Any) -> str:
     """Format structured LLM assertion results as their boolean verdict."""
+    value = unwrap_scorecard_measurement(value)
     verdict = llm_assertion_verdict(value)
     return format_cell_value(verdict if verdict is not None else value)
 

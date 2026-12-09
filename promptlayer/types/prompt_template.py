@@ -503,6 +503,8 @@ class Model(TypedDict, total=False):
     provider: Required[str]
     name: Required[str]
     parameters: Required[Dict[str, object]]
+    display_params: Dict[str, object]
+    model_config_display_name: Optional[str]
 
 
 class Metadata(TypedDict, total=False):

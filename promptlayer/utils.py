@@ -2690,17 +2690,23 @@ def amazon_bedrock_request(
 
     aws_access_key_id = function_kwargs.pop("aws_access_key", None)
     aws_secret_access_key = function_kwargs.pop("aws_secret_key", None)
-    region_name = function_kwargs.pop("aws_region", "us-east-1")
+    aws_session_token = function_kwargs.pop("aws_session_token", None)
+    region_name = function_kwargs.pop("aws_region", None)
 
-    cache_key = f"boto3_bedrock:{aws_access_key_id or ''}:{region_name}"
+    boto_kwargs = {}
+    if aws_access_key_id is not None:
+        boto_kwargs["aws_access_key_id"] = aws_access_key_id
+    if aws_secret_access_key is not None:
+        boto_kwargs["aws_secret_access_key"] = aws_secret_access_key
+    if aws_session_token is not None:
+        boto_kwargs["aws_session_token"] = aws_session_token
+    if region_name is not None:
+        boto_kwargs["region_name"] = region_name
+
+    cache_key = f"boto3_bedrock:{aws_access_key_id or ''}:{region_name or ''}"
     bedrock_client = _get_cached_client(
         cache_key,
-        lambda: boto3.client(
-            "bedrock-runtime",
-            aws_access_key_id=aws_access_key_id,
-            aws_secret_access_key=aws_secret_access_key,
-            region_name=region_name,
-        ),
+        lambda: boto3.client("bedrock-runtime", **boto_kwargs),
     )
 
     stream = function_kwargs.pop("stream", False)
@@ -2720,13 +2726,16 @@ async def aamazon_bedrock_request(
 
     aws_access_key = function_kwargs.pop("aws_access_key", None)
     aws_secret_key = function_kwargs.pop("aws_secret_key", None)
-    aws_region = function_kwargs.pop("aws_region", "us-east-1")
+    aws_session_token = function_kwargs.pop("aws_session_token", None)
+    aws_region = function_kwargs.pop("aws_region", None)
 
     session_kwargs = {}
     if aws_access_key:
         session_kwargs["aws_access_key_id"] = aws_access_key
     if aws_secret_key:
         session_kwargs["aws_secret_access_key"] = aws_secret_key
+    if aws_session_token:
+        session_kwargs["aws_session_token"] = aws_session_token
     if aws_region:
         session_kwargs["region_name"] = aws_region
 

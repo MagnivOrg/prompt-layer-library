@@ -18,6 +18,7 @@ from promptlayer import (
     regex_scorer,
 )
 from promptlayer.evaluations.runner import _execute_cases_async, _execute_cases_sync
+from promptlayer.evaluations.scores import scorer_value_failed
 from promptlayer.evaluations.setup import (
     next_experiment_number_title,
     next_unique_sheet_title,
@@ -613,6 +614,71 @@ def _scorer_column():
     }
 
 
+_EXPLICIT_STEP_SCORE_KEYS = frozenset({"verdict", "raw_value", "score", "error_message"})
+
+
+def _is_explicit_step_score(raw):
+    """A stub score that sets the server verdict independently of the raw value."""
+    return (
+        isinstance(raw, dict)
+        and "verdict" in raw
+        and "raw_value" in raw
+        and set(raw.keys()) <= _EXPLICIT_STEP_SCORE_KEYS
+    )
+
+
+def _per_step_scores(raw, steps):
+    """Map step title -> score when ``raw`` is keyed by those titles.
+
+    Structured scorer payloads (LLM assertions) are not per-step maps: their
+    values are dicts without an explicit ``verdict`` / ``raw_value`` pair.
+    """
+    if not isinstance(raw, dict) or not raw or _is_explicit_step_score(raw):
+        return None
+    titles = {step["title"] for step in steps if step.get("title")}
+    if not titles or not set(raw.keys()) <= titles:
+        return None
+    if not all(_is_explicit_step_score(value) or not isinstance(value, dict) for value in raw.values()):
+        return None
+    return raw
+
+
+def _step_result_payload(spec):
+    """Build one scorecard step result from a raw value or an explicit verdict."""
+    if _is_explicit_step_score(spec):
+        verdict = str(spec["verdict"]).lower()
+        measured = spec.get("raw_value")
+        if verdict == "error":
+            error_message = spec.get("error_message")
+            if error_message is None and isinstance(measured, dict):
+                error_message = measured.get("error")
+            return {
+                "verdict": "error",
+                "error_message": error_message,
+                "raw_value": measured,
+            }
+        payload = {"verdict": verdict, "raw_value": measured}
+        if "score" in spec:
+            payload["score"] = spec["score"]
+        elif not isinstance(measured, dict):
+            payload["score"] = 0.0 if verdict in {"fail", "warn", "error"} else 1.0
+        return payload
+
+    if isinstance(spec, dict) and spec.get("status") == "FAILED":
+        return {
+            "verdict": "error",
+            "error_message": spec.get("error"),
+            "raw_value": spec,
+        }
+
+    failed = scorer_value_failed(spec)
+    return {
+        "score": None if isinstance(spec, dict) else spec,
+        "verdict": "fail" if failed else "pass",
+        "raw_value": spec,
+    }
+
+
 def _stub_scorecard_apis(
     mock_configure_scorecard,
     mock_recalculate_scorecard,
@@ -625,8 +691,10 @@ def _stub_scorecard_apis(
 ):
     """Configure scorecard API mocks for evaluate() tests.
 
-    ``row_scores`` maps row_index -> raw score value (or title -> value dict via
-    default). When omitted, every row uses ``default_raw_value``.
+    ``row_scores`` maps row_index to a score. A score is a raw value, an
+    explicit ``{"verdict", "raw_value"}`` result (so the verdict can disagree
+    with the measurement), or a map of step title to either of those. When a
+    row is omitted, every step uses ``default_raw_value``.
     """
     state = {"steps": []}
 
@@ -673,24 +741,16 @@ def _stub_scorecard_apis(
             raw = row_scores[int(row_index)]
         else:
             raw = default_raw_value
+        by_title = _per_step_scores(raw, state["steps"])
         step_results = {}
         for step in state["steps"]:
-            if isinstance(raw, dict) and raw.get("status") == "FAILED":
-                step_results[step["id"]] = {
-                    "verdict": "error",
-                    "error_message": raw.get("error"),
-                    "raw_value": raw,
-                }
+            if by_title is not None and step["title"] in by_title:
+                spec = by_title[step["title"]]
+            elif by_title is not None:
+                spec = default_raw_value
             else:
-                failed = raw is False or raw == 0 or raw == 0.0
-                if isinstance(raw, dict) and "status" not in raw:
-                    # LLM assertion-style payload
-                    failed = False
-                step_results[step["id"]] = {
-                    "score": raw if not isinstance(raw, dict) else None,
-                    "verdict": "fail" if failed else "pass",
-                    "raw_value": raw,
-                }
+                spec = raw
+            step_results[step["id"]] = _step_result_payload(spec)
         return {
             "success": True,
             "row_index": int(row_index),
@@ -2282,6 +2342,8 @@ def test_format_scorer_value_shows_llm_assertion_verdict():
         == "false"
     )
     assert format_scorer_value({"custom": "object"}) == '{"custom": "object"}'
+    assert format_scorer_value({"value": 250, "verdict": "fail"}) == "250"
+    assert format_scorer_value({"value": 0, "verdict": "pass"}) == "0"
 
 
 def test_assert_passing_score_omits_row_diagnostics():
@@ -2338,6 +2400,94 @@ def test_collect_failing_row_indices_and_pass_rates():
     ]
     assert format_pass_rate(2, 3) == "2/3 (67%)"
     assert format_pass_rate(1, 2) == "1/2 (50%)"
+
+
+def test_scorecard_pass_fail_follows_server_verdict_not_raw_value():
+    """Nonzero measurements can fail, and a raw 0 can pass.
+
+    Mirrors the reported evaluate() summary: length and cosine thresholds
+    disagreed with ``scorer_value_failed``'s ``0`` / nonzero reading, so the
+    summary counted the wrong rows.
+    """
+    from promptlayer.evaluations.scorecard import extract_scorecard_scorer_outputs
+    from promptlayer.evaluations.scores import collect_failing_row_indices, scorer_pass_rates
+
+    steps = [{"id": "s1", "title": "Length <= 100 words"}, {"id": "s2", "title": "Cosine >= 0.8"}]
+    rows = {
+        0: {
+            "s1": {"verdict": "fail", "score": 0.0, "raw_value": 250},
+            "s2": {"verdict": "fail", "score": 0.0, "raw_value": 0.31},
+        },
+        1: {
+            "s1": {"verdict": "fail", "score": 0.0, "raw_value": 412},
+            "s2": {"verdict": "fail", "score": 0.0, "raw_value": 0.12},
+        },
+        2: {
+            "s1": {"verdict": "pass", "score": 1.0, "raw_value": 0},
+            "s2": {"verdict": "pass", "score": 1.0, "raw_value": 0.93},
+        },
+    }
+    cases = []
+    extracted = {}
+    for row_index, step_results in rows.items():
+        scores = extract_scorecard_scorer_outputs({"step_results": step_results}, steps)
+        extracted[row_index] = scores
+        cases.append({"row_index": row_index, "scores": scores})
+
+    assert extracted[0] == {
+        "Length <= 100 words": {"value": 250, "verdict": "fail"},
+        "Cosine >= 0.8": {"value": 0.31, "verdict": "fail"},
+    }
+    assert extracted[1]["Length <= 100 words"]["verdict"] == "fail"
+    assert extracted[1]["Cosine >= 0.8"]["value"] == 0.12
+    # 0 would be a failure if the raw value decided, but the server passed it.
+    assert extracted[2]["Length <= 100 words"] == {"value": 0, "verdict": "pass"}
+    # 0.93 is already a pass under the numeric reading, so the raw value is kept.
+    assert extracted[2]["Cosine >= 0.8"] == 0.93
+
+    assert scorer_pass_rates(cases) == [
+        {"scorer": "Length <= 100 words", "passed": 1, "total": 3, "pass_rate": 1 / 3},
+        {"scorer": "Cosine >= 0.8", "passed": 1, "total": 3, "pass_rate": 1 / 3},
+    ]
+    assert collect_failing_row_indices(cases) == [0, 1]
+
+
+def test_scorecard_keeps_raw_value_when_verdict_agrees():
+    from promptlayer.evaluations.scorecard import extract_scorecard_scorer_outputs
+    from promptlayer.evaluations.scores import scorer_value_failed
+
+    steps = [{"id": "s1", "title": "Check"}]
+    assertion = {"Is helpful?": {"value": False, "reasoning": "The answer ignores the question."}}
+
+    failed = extract_scorecard_scorer_outputs(
+        {"step_results": {"s1": {"verdict": "fail", "raw_value": 0}}},
+        steps,
+    )
+    passed = extract_scorecard_scorer_outputs(
+        {"step_results": {"s1": {"verdict": "pass", "raw_value": 1}}},
+        steps,
+    )
+    llm = extract_scorecard_scorer_outputs(
+        {"step_results": {"s1": {"verdict": "fail", "raw_value": assertion}}},
+        steps,
+    )
+    errored = extract_scorecard_scorer_outputs(
+        {"step_results": {"s1": {"verdict": "error", "error_message": "boom", "raw_value": 3}}},
+        steps,
+    )
+    warned = extract_scorecard_scorer_outputs(
+        {"step_results": {"s1": {"verdict": "warn", "raw_value": 0.4}}},
+        steps,
+    )
+
+    assert failed["Check"] == 0
+    assert passed["Check"] == 1
+    assert llm["Check"] == assertion
+    assert errored["Check"]["status"] == "FAILED"
+    assert warned["Check"] == {"value": 0.4, "verdict": "warn"}
+    assert scorer_value_failed(warned["Check"]) is True
+    assert scorer_value_failed({"value": 0, "verdict": "pass"}) is False
+    assert scorer_value_failed({"value": 250, "verdict": "fail"}) is True
 
 
 @patch("promptlayer.evaluations.runner.flush_traces")
@@ -2661,6 +2811,116 @@ def test_evaluate_include_failure_examples_prints_first_five(
     assert "├" in out
     # Only first five failing examples are printed.
     assert out.count("out-q") <= 5
+
+
+@patch("promptlayer.evaluations.runner.flush_traces")
+@patch("promptlayer.tables.api.upsert_table_by_title")
+@patch("promptlayer.tables.api.list_sheets")
+@patch("promptlayer.tables.api.create_sheet")
+@patch("promptlayer.tables.api.list_smart_sheet_columns")
+@patch("promptlayer.tables.api.create_sheet_column")
+@patch("promptlayer.tables.api.configure_sheet_scorecard")
+@patch("promptlayer.tables.api.add_smart_sheet_rows")
+@patch("promptlayer.tables.api.list_smart_sheet_rows")
+@patch("promptlayer.tables.api.delete_sheet_rows")
+@patch("promptlayer.tables.api.update_sheet_cell")
+@patch("promptlayer.tables.api.recalculate_smart_sheet_scorecard")
+@patch("promptlayer.tables.api.get_sheet_scorecard")
+@patch("promptlayer.tables.api.get_sheet_scorecard_row")
+def test_evaluate_summary_uses_server_verdict_when_raw_value_disagrees(
+    mock_get_scorecard_row,
+    mock_get_scorecard,
+    mock_recalculate_scorecard,
+    mock_update_cell,
+    mock_delete_rows,
+    mock_list_rows,
+    mock_add_rows,
+    mock_configure_scorecard,
+    mock_create_column,
+    mock_list_columns,
+    mock_create_sheet,
+    mock_list_sheets,
+    mock_upsert_table,
+    mock_flush_traces,
+    promptlayer_api_key,
+    base_url,
+    capsys,
+):
+    length = "Length <= 100 words"
+    cosine = "Cosine >= 0.8"
+    mock_upsert_table.return_value = {"id": "1", "title": "Verdict Evals", "workspace_id": 7}
+    mock_list_sheets.return_value = {"data": []}
+    mock_create_sheet.return_value = {"sheet": {"id": "2", "title": "Experiment #1"}}
+    mock_list_columns.return_value = {
+        "data": _base_text_columns()
+        + [
+            {"id": "c4", "title": length, "type": "CODE_EXECUTION"},
+            {"id": "c5", "title": cosine, "type": "CODE_EXECUTION"},
+        ]
+    }
+    rows = [
+        _completed_row(
+            index,
+            {
+                "c1": {"id": f"cell-1-{index}"},
+                "c2": {"id": f"cell-2-{index}"},
+                "c3": {"id": f"cell-3-{index}"},
+            },
+        )
+        for index in range(3)
+    ]
+    mock_add_rows.return_value = {"rows": rows}
+    mock_list_rows.return_value = {"data": rows}
+    mock_delete_rows.return_value = {"success": True}
+    _stub_scorecard_apis(
+        mock_configure_scorecard,
+        mock_recalculate_scorecard,
+        mock_get_scorecard,
+        mock_get_scorecard_row,
+        aggregate_score=1 / 3,
+        row_scores={
+            0: {
+                length: {"verdict": "fail", "score": 0.0, "raw_value": 250},
+                cosine: {"verdict": "fail", "score": 0.0, "raw_value": 0.31},
+            },
+            1: {
+                length: {"verdict": "fail", "score": 0.0, "raw_value": 412},
+                cosine: {"verdict": "fail", "score": 0.0, "raw_value": 0.12},
+            },
+            2: {
+                length: {"verdict": "pass", "score": 1.0, "raw_value": 0},
+                cosine: {"verdict": "pass", "score": 1.0, "raw_value": 0.93},
+            },
+        },
+    )
+
+    result = evaluate(
+        name="Verdict Evals",
+        dataset=[{"input": {"q": f"q{i}"}} for i in range(3)],
+        runner=lambda input_data: f"out-{input_data['q']}",
+        scorers=[
+            code_execution_column(length, code="result = 0"),
+            code_execution_column(cosine, code="result = 0"),
+        ],
+        api_key=promptlayer_api_key,
+        base_url=base_url,
+        include_failure_examples=True,
+    )
+
+    assert result["failed_row_indices"] == [0, 1]
+    assert result["score_cards"] == [
+        {"scorer": length, "passed": 1, "total": 3, "pass_rate": 1 / 3},
+        {"scorer": cosine, "passed": 1, "total": 3, "pass_rate": 1 / 3},
+    ]
+    by_row = {row["row_index"]: row["scores"] for row in result["results"]}
+    assert by_row[0][length] == {"value": 250, "verdict": "fail"}
+    assert by_row[0][cosine] == {"value": 0.31, "verdict": "fail"}
+    assert by_row[2][length] == {"value": 0, "verdict": "pass"}
+    assert by_row[2][cosine] == 0.93
+    out = capsys.readouterr().out
+    assert "1/3 (33%)" in out
+    assert "250" in out
+    assert "0.31" in out
 
 
 @patch("promptlayer.evaluations.runner.flush_traces")

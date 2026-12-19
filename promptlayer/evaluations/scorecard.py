@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional, Sequence
 
 from promptlayer.evaluations.polling import _apoll_until, _poll_until
+from promptlayer.evaluations.scores import scorer_value_failed
 from promptlayer.evaluations.terminal import get_terminal
 from promptlayer.evaluations.utils import (
     _DEFAULT_POLL_INTERVAL_SECONDS,
@@ -230,6 +231,31 @@ async def arecalculate_and_wait_scorecard(
     return payload
 
 
+def _measured_step_value(result: Dict[str, Any]) -> Any:
+    """Prefer the raw measurement, then the normalized score."""
+    if result.get("raw_value") is not None:
+        return result["raw_value"]
+    score = result.get("score")
+    if isinstance(score, (int, float)):
+        return score
+    return None
+
+
+def _server_verdict_disagrees(measured: Any, verdict: str) -> bool:
+    """True when pass/fail inferred from the raw value contradicts the server.
+
+    ``scorer_value_failed`` treats only ``0`` / ``false`` as numeric failures, so
+    a failed word count of 250 or a passed empty answer of 0 would be reversed
+    if the raw value were returned on its own.
+    """
+    failed = scorer_value_failed(measured)
+    if verdict == "pass":
+        return failed
+    if verdict in {"fail", "warn"}:
+        return not failed
+    return False
+
+
 def _map_step_result_to_score_value(result: Optional[Dict[str, Any]]) -> Any:
     if not result:
         return None
@@ -239,10 +265,14 @@ def _map_step_result_to_score_value(result: Optional[Dict[str, Any]]) -> Any:
             "status": "FAILED",
             "error": result.get("error_message") or result.get("evidence") or result.get("raw_value") or result,
         }
-    if result.get("raw_value") is not None:
-        return result["raw_value"]
-    if isinstance(result.get("score"), (int, float)):
-        return result["score"]
+    measured = _measured_step_value(result)
+    # Keep the raw value when it already encodes the same pass/fail as the
+    # server (0/1, booleans, LLM assertions). When they disagree, keep the
+    # measurement and let the verdict decide.
+    if measured is not None and verdict in {"pass", "fail", "warn"} and _server_verdict_disagrees(measured, verdict):
+        return {"value": measured, "verdict": verdict}
+    if measured is not None:
+        return measured
     if verdict == "pass":
         return True
     if verdict in {"fail", "warn"}:

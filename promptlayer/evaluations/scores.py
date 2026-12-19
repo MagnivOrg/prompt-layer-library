@@ -70,7 +70,52 @@ def llm_assertion_verdict(value: Any) -> Optional[bool]:
     return all(verdicts) if verdicts else None
 
 
+# Server verdicts that decide pass/fail even when the raw measurement would not.
+# ``warn`` fails the row, matching scorecard mapping of warn to a failed step.
+_FAILING_SCORECARD_VERDICTS = frozenset({"fail", "warn", "error"})
+_SCORECARD_VERDICT_KEYS = frozenset({"value", "verdict"})
+
+
+def scorecard_step_verdict(value: Any) -> Optional[str]:
+    """Return a server verdict stored beside a raw measurement.
+
+    Scorecard rows whose raw measurement disagrees with the server verdict are
+    wrapped as ``{"value": <measurement>, "verdict": <verdict>}``. Plain scores
+    (``0``, ``false``, assertion payloads) stay unchanged so they keep matching
+    the JS SDK's ``scorerValueFailed``.
+    """
+    if not isinstance(value, dict) or set(value.keys()) != _SCORECARD_VERDICT_KEYS:
+        return None
+    verdict = value.get("verdict")
+    if not isinstance(verdict, str):
+        return None
+    normalized = verdict.strip().lower()
+    if normalized == "pass" or normalized in _FAILING_SCORECARD_VERDICTS:
+        return normalized
+    return None
+
+
+def unwrap_scorecard_measurement(value: Any) -> Any:
+    """Return the raw measurement when ``value`` carries a server verdict."""
+    if scorecard_step_verdict(value) is None:
+        return value
+    return value.get("value")
+
+
 def scorer_value_failed(value: Any) -> bool:
+    """Return whether a scorer value counts as a failure.
+
+    Plain values stay aligned with JS ``evaluations/scores.ts``: ``false``,
+    ``0``, a ``FAILED`` status, a false ``comparison_result``, or any failed
+    LLM assertion. A nonzero measurement is not a pass when the server verdict
+    wrapped beside it is ``fail``, ``warn``, or ``error``, and a raw ``0`` is
+    not a failure when that verdict is ``pass``.
+    """
+    verdict = scorecard_step_verdict(value)
+    if verdict == "pass":
+        return False
+    if verdict in _FAILING_SCORECARD_VERDICTS:
+        return True
     if value is False or value == 0 or value == 0.0:
         return True
     if isinstance(value, dict) and value.get("status") == "FAILED":
